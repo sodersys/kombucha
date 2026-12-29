@@ -1,0 +1,168 @@
+From bbe9a267ef0f0ed528333471ad072e4301c9c993 Mon Sep 17 00:00:00 2001
+From: sodersys <emi@sodere.xyz>
+Date: Tue, 29 Dec 2026 13:03:45 -0600
+Subject: [PATCH] winex11.drv: Replace the clip window if its owner is gone.
+
+The cursor clipping window belongs to explorer, but its XID is stored in a
+property of the desktop window, which outlives explorer. If explorer gets
+killed while wineserver keeps running, for example by the OOM killer or
+systemd, every process that clips the cursor afterwards uses a dead XID and
+exits with a BadWindow error on X_UnmapWindow. Restarting the application
+doesn't help, as the desktop window is reused.
+
+Check the window before clipping and create a new one if it's gone or its XID
+was reused, and ignore BadWindow errors on it in case it goes away later.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/winex11.drv/mouse.c       |  2 +-
+ dlls/winex11.drv/window.c      | 75 +++++++++++++++++++++++++++++-----
+ dlls/winex11.drv/x11drv.h      |  1 +
+ dlls/winex11.drv/x11drv_main.c |  6 +++
+ 4 files changed, 72 insertions(+), 12 deletions(-)
+
+diff --git a/dlls/winex11.drv/mouse.c b/dlls/winex11.drv/mouse.c
+index 2107e78..f4cdb13 100644
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -475,7 +475,7 @@ static BOOL grab_clipping_window( const RECT *clip )
+     if (!is_current_process_focused()) return TRUE;
+ 
+     if (!data) return FALSE;
+-    if (!(clip_window = init_clip_window())) return TRUE;
++    if (!(clip_window = data->clipping_cursor ? init_clip_window() : validate_clip_window())) return TRUE;
+ 
+     if (keyboard_grabbed)
+     {
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index ae677bb..973c652 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1246,6 +1246,69 @@ Window init_clip_window(void)
+ }
+ 
+ 
++/***********************************************************************
++ *     create_clip_window
++ *
++ * Create the cursor clipping window and share it with the other processes.
++ */
++static void create_clip_window( HWND desktop )
++{
++    struct x11drv_thread_data *data = x11drv_init_thread_data();
++    XSetWindowAttributes attr;
++
++    attr.override_redirect = TRUE;
++    attr.event_mask = StructureNotifyMask | FocusChangeMask;
++    data->clip_window = XCreateWindow( data->display, root_window, 0, 0, 1, 1, 0, 0,
++                                       InputOnly, default_visual.visual,
++                                       CWOverrideRedirect | CWEventMask, &attr );
++    XFlush( data->display );
++    NtUserSetProp( desktop, clip_window_prop, (HANDLE)data->clip_window );
++}
++
++
++static int clip_window_error( Display *display, XErrorEvent *event, void *arg )
++{
++    return event->error_code == BadWindow || event->error_code == BadDrawable;
++}
++
++/* check that the clip window exists, and that its XID hasn't been reused for something else */
++static BOOL is_clip_window_valid( Display *display, Window window )
++{
++    XWindowAttributes attr;
++    BOOL ret;
++
++    X11DRV_expect_error( display, clip_window_error, NULL );
++    ret = XGetWindowAttributes( display, window, &attr );
++    if (X11DRV_check_error()) ret = FALSE;
++    return ret && attr.class == InputOnly && attr.override_redirect;
++}
++
++
++/***********************************************************************
++ *     validate_clip_window
++ *
++ * The clip window goes away with the process that created it, usually explorer, but the
++ * desktop window and its properties don't. Replace the clip window if that happened.
++ */
++Window validate_clip_window(void)
++{
++    struct x11drv_thread_data *data = x11drv_init_thread_data();
++    HWND desktop = NtUserGetDesktopWindow();
++    Window old;
++
++    if (!(old = init_clip_window()) || is_clip_window_valid( data->display, old )) return old;
++
++    /* another thread may have replaced it already */
++    data->clip_window = 0;
++    if (init_clip_window() && data->clip_window != old &&
++        is_clip_window_valid( data->display, data->clip_window )) return data->clip_window;
++
++    create_clip_window( desktop );
++    WARN( "clip window %lx is gone, replaced with %lx\n", old, data->clip_window );
++    return data->clip_window;
++}
++
++
+ /***********************************************************************
+  *     window_set_user_time
+  */
+@@ -2805,17 +2868,7 @@ BOOL X11DRV_CreateWindow( HWND hwnd )
+ {
+     if (hwnd == NtUserGetDesktopWindow())
+     {
+-        struct x11drv_thread_data *data = x11drv_init_thread_data();
+-        XSetWindowAttributes attr;
+-
+-        /* create the cursor clipping window */
+-        attr.override_redirect = TRUE;
+-        attr.event_mask = StructureNotifyMask | FocusChangeMask;
+-        data->clip_window = XCreateWindow( data->display, root_window, 0, 0, 1, 1, 0, 0,
+-                                           InputOnly, default_visual.visual,
+-                                           CWOverrideRedirect | CWEventMask, &attr );
+-        XFlush( data->display );
+-        NtUserSetProp( hwnd, clip_window_prop, (HANDLE)data->clip_window );
++        create_clip_window( hwnd );
+         X11DRV_DisplayDevices_RegisterEventHandlers();
+     }
+     return TRUE;
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index aea4036..c089ed9 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -742,6 +742,7 @@ extern void net_supported_init( struct x11drv_thread_data *data );
+ extern BOOL is_net_supported( Atom atom );
+ 
+ extern Window init_clip_window(void);
++extern Window validate_clip_window(void);
+ extern void window_set_user_time( struct x11drv_win_data *data, Time time, BOOL init );
+ extern void window_clear_padding( struct x11drv_win_data *data );
+ extern UINT get_window_net_wm_state( Display *display, Window window );
+diff --git a/dlls/winex11.drv/x11drv_main.c b/dlls/winex11.drv/x11drv_main.c
+index bb3fec4..3e6b00d 100644
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -205,6 +205,8 @@ const char * const X11DRV_atom_names[NB_XATOMS - FIRST_XATOM] =
+  */
+ static inline BOOL ignore_error( Display *display, XErrorEvent *event )
+ {
++    struct x11drv_thread_data *data = x11drv_thread_data();
++
+     if ((event->request_code == X_SetInputFocus ||
+          event->request_code == X_ChangeWindowAttributes ||
+          event->request_code == X_ConfigureWindow ||
+@@ -212,6 +214,10 @@ static inline BOOL ignore_error( Display *display, XErrorEvent *event )
+         (event->error_code == BadMatch ||
+          event->error_code == BadWindow)) return TRUE;
+ 
++    /* the clip window belongs to another process and may go away at any time */
++    if (data && display == data->display && event->error_code == BadWindow &&
++        data->clip_window && event->resourceid == data->clip_window) return TRUE;
++
+     /* the clipboard display interacts with external windows, ignore all errors */
+     if (display == clipboard_display) return TRUE;
+ 
+-- 
+2.56.0
+
